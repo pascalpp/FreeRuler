@@ -30,6 +30,10 @@ func rulerContextMenu(for view: NSView) -> NSMenu {
     item.identifier = rulerSettingsContextMenuItemIdentifier
     item.target = NSApp.delegate
     menu.addItem(item)
+    if let appDelegate = NSApp.delegate as? AppDelegate {
+        menu.addItem(appDelegate.makeRotationMenuItem())
+        menu.addItem(appDelegate.makeFreeRotationMenuItem())
+    }
     return menu
 }
 

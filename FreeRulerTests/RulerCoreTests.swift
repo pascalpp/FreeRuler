@@ -138,6 +138,8 @@ final class RulerCoreTests: XCTestCase {
         let decoded = try JSONDecoder().decode(RulerInstanceState.self, from: data)
 
         XCTAssertEqual(decoded, state)
+        XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("rotationDegrees"))
+        XCTAssertEqual(decoded.layout.rotationDegrees, 0)
         assertColor(
             decoded.settings.rulerColor,
             equals: NSColor(deviceRed: 0.1, green: 0.2, blue: 0.3, alpha: 1)
@@ -376,7 +378,11 @@ final class RulerCoreTests: XCTestCase {
             ))
 
             XCTAssertTrue(manager.activeController === first)
-            XCTAssertEqual(menu?.items.count, 1)
+            XCTAssertEqual(menu?.items.compactMap(\.action), [
+                #selector(AppDelegate.openRulerSettings(_:)),
+                #selector(AppDelegate.setRulerRotation(_:)),
+                #selector(AppDelegate.startFreeRotation(_:)),
+            ])
 
             let item = menu?.items.first
             XCTAssertEqual(item?.identifier, rulerSettingsContextMenuItemIdentifier)
@@ -384,6 +390,249 @@ final class RulerCoreTests: XCTestCase {
             XCTAssertEqual(item?.action, #selector(AppDelegate.openRulerSettings(_:)))
             XCTAssertEqual(item?.keyEquivalent, "")
             XCTAssertTrue(item?.target === appDelegate)
+        }
+    }
+
+    func testRotatedRulerPreservesZeroPointAndResizesAlongItsOwnAxes() throws {
+        let zero = NSPoint(x: 300, y: 450)
+        let controller = RulerController(state: RulerInstanceState(
+            settings: RulerSettings(),
+            layout: RulerLayoutState(zeroPoint: zero, horizontalLength: 300, verticalLength: 250)
+        ))
+        let window = controller.rulerWindow
+
+        for angle: CGFloat in [37.5, -120, 90, -90, 180, 0] {
+            controller.setRotation(degrees: angle)
+            XCTAssertEqual(window.zeroPoint().x, zero.x, accuracy: 0.0001)
+            XCTAssertEqual(window.zeroPoint().y, zero.y, accuracy: 0.0001)
+        }
+
+        controller.setRotation(degrees: 405)
+        XCTAssertEqual(window.rotationDegrees, 45)
+        XCTAssertEqual(window.zeroPoint().x, zero.x, accuracy: 0.0001)
+        XCTAssertEqual(window.zeroPoint().y, zero.y, accuracy: 0.0001)
+
+        let screenDelta = NSPoint(x: 75, y: 50).applying(window.rotationTransform)
+        controller.resizeRotatedWing(
+            .horizontal,
+            from: 300,
+            screenDelta: NSSize(width: screenDelta.x, height: screenDelta.y)
+        )
+        XCTAssertEqual(window.length(of: .horizontal), 375, accuracy: 0.0001)
+        XCTAssertEqual(window.length(of: .vertical), 250, accuracy: 0.0001)
+        XCTAssertEqual(window.zeroPoint().x, zero.x, accuracy: 0.0001)
+        XCTAssertEqual(window.zeroPoint().y, zero.y, accuracy: 0.0001)
+
+        XCTAssertTrue(controller.setWing(.horizontal, isVisible: false))
+        XCTAssertEqual(window.zeroPoint().x, zero.x, accuracy: 0.0001)
+        XCTAssertEqual(window.zeroPoint().y, zero.y, accuracy: 0.0001)
+
+        let saved = try JSONEncoder().encode(controller.state)
+        let restored = RulerController(state: try JSONDecoder().decode(RulerInstanceState.self, from: saved))
+        XCTAssertEqual(restored.rulerWindow.rotationDegrees, 45)
+        XCTAssertTrue(restored.setWing(.horizontal, isVisible: true))
+
+        restored.setRotation(degrees: 0)
+        XCTAssertEqual(restored.rulerWindow.length(of: .horizontal), 375, accuracy: 0.0001)
+        XCTAssertEqual(restored.rulerWindow.zeroPoint(), zero)
+    }
+
+    func testFreeRotationPreviewsPointerAnglesBeforeSavingAndCanCancel() {
+        let zero = NSPoint(x: 300, y: 450)
+        let controller = RulerController(state: RulerInstanceState(
+            settings: RulerSettings(),
+            layout: RulerLayoutState(zeroPoint: zero, horizontalLength: 300, verticalLength: 250)
+        ))
+        controller.setRotation(degrees: 15)
+        var savedChanges = 0
+        controller.onStateChanged = { _ in savedChanges += 1 }
+        let start = NSPoint(x: 400, y: 450)
+        let rotation = RulerFreeRotation(controller: controller, mouseLocation: start)
+
+        rotation.update(at: start)
+        XCTAssertEqual(controller.rulerWindow.rotationDegrees, 15)
+        rotation.update(at: NSPoint(x: 400, y: 350))
+        XCTAssertEqual(controller.rulerWindow.rotationDegrees, 45, accuracy: 0.0001)
+        rotation.update(at: zero)
+        XCTAssertEqual(controller.rulerWindow.rotationDegrees, 45, accuracy: 0.0001)
+        rotation.update(at: NSPoint(x: 400, y: 550))
+        XCTAssertEqual(controller.rulerWindow.rotationDegrees, -45, accuracy: 0.0001)
+        XCTAssertEqual(controller.rulerWindow.zeroPoint(), zero)
+        XCTAssertEqual(controller.state.layout.rotationDegrees, 15)
+        XCTAssertEqual(savedChanges, 0)
+
+        rotation.finish(keepAngle: false)
+        XCTAssertEqual(controller.rulerWindow.rotationDegrees, 15)
+        XCTAssertEqual(controller.state.layout.rotationDegrees, 15)
+        XCTAssertEqual(savedChanges, 0)
+
+        let keptRotation = RulerFreeRotation(controller: controller, mouseLocation: start)
+        keptRotation.update(at: NSPoint(x: 300, y: 350))
+        keptRotation.finish(keepAngle: true)
+        XCTAssertEqual(controller.state.layout.rotationDegrees, 90, accuracy: 0.0001)
+        XCTAssertEqual(controller.state.layout.zeroPoint, zero)
+        XCTAssertEqual(savedChanges, 1)
+    }
+
+    func testFreeRotationAimsTheVisibleScaleFromEachZeroCorner() {
+        let zero = NSPoint(x: 300, y: 450)
+        let start = NSPoint(x: 350, y: 350)
+        let right = NSPoint(x: 400, y: 450)
+        let cases: [(ZeroCorner, RulerWingVisibility, CGFloat)] = [
+            (.topLeft, RulerWingVisibility(), 0),
+            (.topRight, RulerWingVisibility(), 180),
+            (.topLeft, RulerWingVisibility(horizontal: false), -90),
+            (.bottomLeft, RulerWingVisibility(horizontal: false), 90),
+        ]
+
+        for (corner, visibility, angle) in cases {
+            let controller = RulerController(state: RulerInstanceState(
+                settings: RulerSettings(zeroCorner: corner),
+                visibility: visibility,
+                layout: RulerLayoutState(zeroPoint: zero, horizontalLength: 300, verticalLength: 250)
+            ))
+            let rotation = RulerFreeRotation(controller: controller, mouseLocation: start)
+            rotation.update(at: right)
+            XCTAssertEqual(controller.rulerWindow.rotationDegrees, angle, accuracy: 0.0001)
+            XCTAssertEqual(controller.rulerWindow.zeroPoint(), zero)
+        }
+    }
+
+    func testFreeRotationShortcutCommitsWithReturnAndCancelsWithEscape() {
+        withRestoredRulerSetState {
+            withInstalledAppDelegate { appDelegate in
+                let zero = NSPoint(x: 500, y: 500)
+                let controller = appDelegate.rulerManager.addRuler(state: RulerInstanceState(
+                    settings: RulerSettings(zeroCorner: .topLeft),
+                    layout: RulerLayoutState(zeroPoint: zero, horizontalLength: 400, verticalLength: 300)
+                ))
+                defer {
+                    appDelegate.cancelFreeRotation(for: controller)
+                    controller.hide()
+                    appDelegate.timer?.invalidate()
+                }
+                controller.show()
+                controller.setRotation(degrees: 15)
+
+                var pointer = NSPoint(x: 600, y: 500)
+                appDelegate.mouseLocation = { pointer }
+                let menu = NSMenu()
+                menu.addItem(appDelegate.makeFreeRotationMenuItem())
+                let shortcut = keyDownEvent(characters: "r", keyCode: UInt16(kVK_ANSI_R), modifiers: [.command, .shift])
+                let returnKey = keyDownEvent(characters: "\r", keyCode: UInt16(kVK_Return))
+                let escape = keyDownEvent(characters: "\u{1b}", keyCode: UInt16(kVK_Escape))
+
+                guard menu.performKeyEquivalent(with: shortcut) else {
+                    return XCTFail("Shift-Command-R did not trigger Free Rotate")
+                }
+                pointer = NSPoint(x: 600, y: 400)
+                appDelegate.onInterval()
+                XCTAssertEqual(controller.rulerWindow.rotationDegrees, 45, accuracy: 0.0001)
+                XCTAssertEqual(prefs.loadRulerSetState()?.rulers.first?.layout.rotationDegrees, 15)
+
+                pointer = NSPoint(x: 500, y: 400)
+                XCTAssertTrue(appDelegate.handleFreeRotationKey(returnKey, for: controller))
+                XCTAssertEqual(controller.state.layout.rotationDegrees, 90)
+                XCTAssertEqual(prefs.loadRulerSetState()?.rulers.first?.layout.rotationDegrees, 90)
+
+                guard menu.performKeyEquivalent(with: shortcut) else {
+                    return XCTFail("Shift-Command-R did not restart Free Rotate")
+                }
+                pointer = NSPoint(x: 600, y: 600)
+                appDelegate.onInterval()
+                XCTAssertEqual(controller.rulerWindow.rotationDegrees, -45, accuracy: 0.0001)
+                XCTAssertTrue(appDelegate.handleFreeRotationKey(escape, for: controller))
+                XCTAssertEqual(controller.rulerWindow.rotationDegrees, 90)
+                XCTAssertEqual(prefs.loadRulerSetState()?.rulers.first?.layout.rotationDegrees, 90)
+            }
+        }
+    }
+
+    func testSwitchingRulersCancelsFreeRotationPreview() {
+        withRestoredRulerSetState {
+            withInstalledAppDelegate { appDelegate in
+                let manager = appDelegate.rulerManager
+                let first = manager.createRuler(defaults: RulerSettings(zeroCorner: .topLeft))
+                let second = manager.createRuler(defaults: RulerSettings(zeroCorner: .topLeft))
+                defer {
+                    appDelegate.cancelFreeRotation(for: first)
+                    first.hide()
+                    second.hide()
+                    appDelegate.timer?.invalidate()
+                }
+                first.show()
+                second.show()
+                manager.markActive(first)
+                first.setRotation(degrees: 15)
+                second.setRotation(degrees: 30)
+
+                let zero = first.rulerWindow.zeroPoint()
+                var pointer = NSPoint(x: zero.x + 100, y: zero.y)
+                appDelegate.mouseLocation = { pointer }
+                appDelegate.startFreeRotation(self)
+                pointer.y -= 100
+                appDelegate.onInterval()
+                XCTAssertEqual(first.rulerWindow.rotationDegrees, 45, accuracy: 0.0001)
+
+                XCTAssertTrue(manager.cycleActiveRuler() === second)
+                XCTAssertEqual(first.rulerWindow.rotationDegrees, 15)
+                XCTAssertEqual(first.state.layout.rotationDegrees, 15)
+                pointer.x += 100
+                appDelegate.onInterval()
+                XCTAssertEqual(second.rulerWindow.rotationDegrees, 30)
+                XCTAssertEqual(second.state.layout.rotationDegrees, 30)
+            }
+        }
+    }
+
+    func testFreeRotationSessionHandlesClicksAndRemovesItsMouseMonitorWhenFinished() {
+        let controller = RulerController(state: RulerInstanceState.createFromDefaults())
+        let rotation = RulerFreeRotation(controller: controller, mouseLocation: .zero)
+        let outsideClick = mouseEvent(type: .leftMouseDown, location: .zero, windowNumber: 0, timestamp: 0)
+        let rulerClick = mouseEvent(
+            type: .leftMouseDown,
+            location: .zero,
+            windowNumber: controller.rulerWindow.windowNumber,
+            timestamp: 0.1
+        )
+        var results: [Bool] = []
+        rotation.monitorClicks { results.append($0) }
+
+        NSApp.sendEvent(outsideClick)
+        NSApp.sendEvent(rulerClick)
+        XCTAssertEqual(results, [false, true])
+
+        rotation.finish(keepAngle: false)
+        NSApp.sendEvent(outsideClick)
+        XCTAssertEqual(results, [false, true])
+    }
+
+    func testRotatedRulerBodiesAndResizeHandlesReceiveHits() throws {
+        let controller = RulerController(state: RulerInstanceState(
+            settings: RulerSettings(zeroCorner: .topLeft),
+            layout: RulerLayoutState(zeroPoint: NSPoint(x: 500, y: 500), horizontalLength: 400, verticalLength: 300)
+        ))
+        let window = controller.rulerWindow
+        let content = try XCTUnwrap(window.contentView)
+        let rules: [RuleView] = [window.horizontalRule, window.verticalRule]
+
+        func hit(at point: NSPoint, in view: NSView) -> NSView? {
+            let windowPoint = view.convert(point, to: nil)
+            let parentPoint = content.superview?.convert(windowPoint, from: nil) ?? windowPoint
+            return content.hitTest(parentPoint)
+        }
+
+        for angle: CGFloat in [0, -30, -45, -80, -120, -170, 40, 90, 140] {
+            controller.setRotation(degrees: angle)
+            for rule in rules {
+                let label = "\(String(describing: type(of: rule))) at \(angle)°"
+                let bodyPoint = NSPoint(x: rule.bounds.width * 0.75, y: rule.bounds.midY)
+                XCTAssertTrue(hit(at: bodyPoint, in: rule) === rule, label)
+
+                let handle = try XCTUnwrap(resizeHandle(in: rule))
+                let handlePoint = NSPoint(x: handle.bounds.midX, y: handle.bounds.midY)
+                XCTAssertTrue(hit(at: handlePoint, in: handle) === handle, label)
+            }
         }
     }
 
@@ -3854,11 +4103,11 @@ final class RulerCoreTests: XCTestCase {
         try test()
     }
 
-    private func keyDownEvent(characters: String, keyCode: UInt16) -> NSEvent {
+    private func keyDownEvent(characters: String, keyCode: UInt16, modifiers: NSEvent.ModifierFlags = []) -> NSEvent {
         return NSEvent.keyEvent(
             with: .keyDown,
             location: .zero,
-            modifierFlags: [],
+            modifierFlags: modifiers,
             timestamp: 0,
             windowNumber: 0,
             context: nil,

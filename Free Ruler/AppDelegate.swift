@@ -65,6 +65,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         manager.onActiveControllerChanged = { [weak self] controller in
             guard let self = self else { return }
 
+            if let rotation = self.freeRotation, rotation.controller !== controller {
+                self.finishFreeRotation(keepAngle: false)
+            }
             self.updateDisplay()
 
             guard let settingsController = self.rulerSettingsController,
@@ -92,6 +95,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }()
 
     var timer: Timer?
+    var mouseLocation = { NSEvent.mouseLocation }
     private var timerInterval: TimeInterval?
     private let mouseTickDrawingSuppressedOwners = NSHashTable<AnyObject>.weakObjects()
     let foregroundTimerInterval: TimeInterval = 1 / 60 // 60 fps
@@ -116,6 +120,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     var preferencesController: PreferencesController? = nil
     var rulerSettingsController: RulerSettingsController? = nil
     private let hotkeyBezel = HotkeyBezel()
+    private var freeRotation: RulerFreeRotation?
     private var uiTestSupport: UITestSupport?
     private var interfaceStyleObserver: NSObjectProtocol?
 #if SPARKLE
@@ -140,6 +145,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         uiTestSupport?.writeCursorState("none")
 
         subscribeToPrefs()
+        installRotationMenuItems()
         updateDisplay()
         uiTestSupport?.writePreferencesState()
 #if SPARKLE
@@ -431,6 +437,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidResignActive(_ notification: Notification) {
+        finishFreeRotation(keepAngle: false)
         rulerManager.setApplicationActive(false)
 
         for controller in rulerManager.controllers {
@@ -533,6 +540,150 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         rulerSettingsController?.show(attachedTo: controller, sender: sender)
+    }
+
+    func makeRotationMenuItem() -> NSMenuItem {
+        let item = NSMenuItem(
+            title: NSLocalizedString("Set Rotation…", comment: "Command to set the rotation angle of a ruler"),
+            action: #selector(setRulerRotation(_:)),
+            keyEquivalent: ""
+        )
+        item.target = self
+        return item
+    }
+
+    func makeFreeRotationMenuItem() -> NSMenuItem {
+        let item = NSMenuItem(
+            title: NSLocalizedString("Free Rotate", comment: "Command to rotate a ruler by moving the pointer"),
+            action: #selector(startFreeRotation(_:)),
+            keyEquivalent: "r"
+        )
+        item.keyEquivalentModifierMask = [.command, .shift]
+        item.target = self
+        return item
+    }
+
+    private func installRotationMenuItems() {
+        for menu in NSApp.mainMenu?.items.compactMap(\.submenu) ?? [] {
+            guard let index = menu.items.firstIndex(where: { $0.action == #selector(openRulerSettings(_:)) }) else {
+                continue
+            }
+            menu.insertItem(makeRotationMenuItem(), at: index + 1)
+            menu.insertItem(makeFreeRotationMenuItem(), at: index + 2)
+            break
+        }
+    }
+
+    @objc func startFreeRotation(_ sender: Any) {
+        guard let controller = rulerManager.activeController,
+              controller.isVisible,
+              !controller.isRulerInteractionSuspended else { return }
+
+        if freeRotation != nil {
+            finishFreeRotation(keepAngle: true)
+            return
+        }
+
+        controller.rulerWindow.makeKey()
+        let rotation = RulerFreeRotation(controller: controller, mouseLocation: mouseLocation())
+        freeRotation = rotation
+        suppressMouseTickDrawing(owner: rotation)
+        updateMouseTickTimer()
+
+        rotation.monitorClicks { [weak self] keepAngle in
+            self?.finishFreeRotation(keepAngle: keepAngle)
+        }
+
+        hotkeyBezel.show(
+            NSLocalizedString("Return to keep · Esc to cancel", comment: "On-screen instructions while freely rotating a ruler"),
+            on: controller.rulerWindow.screen
+        )
+    }
+
+    func handleFreeRotationKey(_ event: NSEvent, for controller: RulerController) -> Bool {
+        guard freeRotation?.controller === controller else { return false }
+
+        let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting(.capsLock)
+        switch Int(event.keyCode) {
+        case kVK_Escape:
+            finishFreeRotation(keepAngle: false)
+        case kVK_Return, kVK_ANSI_KeypadEnter:
+            finishFreeRotation(keepAngle: true)
+        case kVK_ANSI_R where modifiers == [.command, .shift]:
+            if !event.isARepeat {
+                finishFreeRotation(keepAngle: true)
+            }
+        default:
+            if modifiers.contains(.command) {
+                finishFreeRotation(keepAngle: false)
+                return false
+            }
+        }
+        return true
+    }
+
+    func cancelFreeRotation(for controller: RulerController) {
+        if freeRotation?.controller === controller {
+            finishFreeRotation(keepAngle: false)
+        }
+    }
+
+    private func finishFreeRotation(keepAngle: Bool) {
+        guard let rotation = freeRotation else { return }
+        freeRotation = nil
+        rotation.finish(keepAngle: keepAngle, at: keepAngle ? mouseLocation() : nil)
+        unsuppressMouseTickDrawing(owner: rotation)
+        updateMouseTickTimer()
+    }
+
+    @objc func setRulerRotation(_ sender: Any) {
+        guard let controller = rulerManager.activeController else { return }
+
+        let alert = NSAlert()
+        alert.messageText = NSLocalizedString("Set Ruler Rotation", comment: "Title of the ruler rotation dialog")
+        alert.informativeText = NSLocalizedString(
+            "Enter an angle in degrees. Positive angles turn clockwise.",
+            comment: "Instructions for entering a rotation angle"
+        )
+        alert.addButton(withTitle: NSLocalizedString("Rotate", comment: "Apply a ruler rotation angle"))
+        let cancelButton = alert.addButton(withTitle: NSLocalizedString("Cancel", comment: "Cancel the ruler rotation dialog"))
+        cancelButton.keyEquivalent = "\u{1b}"
+        alert.addButton(withTitle: NSLocalizedString("Reset to 0°", comment: "Return the ruler to its original angle"))
+
+        let numberFormat = NumberFormatter()
+        numberFormat.numberStyle = .decimal
+        numberFormat.usesGroupingSeparator = false
+        numberFormat.maximumFractionDigits = 10
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 180, height: 24))
+        field.stringValue = numberFormat.string(from: NSNumber(value: Double(controller.state.layout.rotationDegrees))) ?? "0"
+        field.setAccessibilityLabel(NSLocalizedString("Angle in degrees", comment: "Label for the rotation input"))
+        alert.accessoryView = field
+        alert.window.initialFirstResponder = field
+
+        while true {
+            switch alert.runModal() {
+            case .alertFirstButtonReturn:
+                let value = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                let entireInput = NSRange(value.startIndex..., in: value)
+                var parsedRange = entireInput
+                var parsedValue: AnyObject?
+                if (try? numberFormat.getObjectValue(&parsedValue, for: value, range: &parsedRange)) != nil,
+                   parsedRange == entireInput,
+                   let degrees = (parsedValue as? NSNumber)?.doubleValue, degrees.isFinite {
+                    controller.setRotation(degrees: CGFloat(degrees))
+                    return
+                }
+                alert.informativeText = NSLocalizedString(
+                    "Enter a number for the angle in degrees.",
+                    comment: "Error shown when the rotation angle is invalid"
+                )
+            case .alertThirdButtonReturn:
+                controller.setRotation(degrees: 0)
+                return
+            default:
+                return
+            }
+        }
     }
 
     @IBAction func newRuler(_ sender: Any) {
@@ -738,6 +889,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ aNotification: Notification) {
         closeRulerColorPanel()
+        finishFreeRotation(keepAngle: false)
         saveRulerSetState()
         prefs.save()
     }
@@ -750,8 +902,11 @@ extension AppDelegate: NSMenuItemValidation {
         switch menuItem.action {
         case #selector(newRuler(_:)):
             return true
-        case #selector(openRulerSettings(_:)):
+        case #selector(openRulerSettings(_:)), #selector(setRulerRotation(_:)):
             return rulerManager.activeController != nil
+        case #selector(startFreeRotation(_:)):
+            guard let controller = rulerManager.activeController else { return false }
+            return controller.isVisible && !controller.isRulerInteractionSuspended
         case #selector(closeKeyWindow(_:)):
             return rulerManager.activeController != nil || NSApp.keyWindow?.isVisible == true
         case #selector(toggleGroupRulers(_:)):
@@ -838,7 +993,8 @@ extension AppDelegate {
     private func updateMouseTickTimer() {
         mouseTickTimerPolicy.updateVisibleRulers(hasVisibleRuler)
 
-        guard let timeInterval = mouseTickTimerPolicy.desiredInterval else {
+        let desiredInterval = freeRotation != nil ? foregroundTimerInterval : mouseTickTimerPolicy.desiredInterval
+        guard let timeInterval = desiredInterval else {
             stopTimer()
             return
         }
@@ -872,7 +1028,12 @@ extension AppDelegate {
     }
 
     private func updateMouseLocation() {
-        let mouseLoc = NSEvent.mouseLocation
+        let mouseLoc = mouseLocation()
+
+        if let freeRotation = freeRotation {
+            freeRotation.update(at: mouseLoc)
+            return
+        }
 
         for controller in rulerManager.controllers where controller.isVisible {
             controller.drawMouseTick(at: mouseLoc)

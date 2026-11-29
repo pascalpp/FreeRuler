@@ -267,7 +267,14 @@ final class RulerWindow: NSPanel {
     let verticalRule: VerticalRule
 
     private let rulerContentView: RulerContentView
+    private var rotatedZeroOffset: NSPoint?
     private(set) var settings: RulerSettings
+    private(set) var rotationDegrees: CGFloat = 0
+    private(set) var isApplyingLayout = false
+
+    var rotationTransform: CGAffineTransform {
+        return CGAffineTransform(rotationAngle: -rotationDegrees * .pi / 180)
+    }
 
     init(frame: NSRect, settings: RulerSettings = RulerSettings(defaults: prefs)) {
         self.settings = settings
@@ -321,7 +328,10 @@ final class RulerWindow: NSPanel {
         verticalRule.nextResponder = self
         rulerContentView.nextResponder = self
 
-        contentView = rulerContentView
+        let container = RulerWindowContainer(frame: NSRect(origin: .zero, size: frame.size))
+        container.autoresizesSubviews = false
+        container.addSubview(rulerContentView)
+        contentView = container
         apply(settings: settings)
         updateLayoutForCurrentZeroCorner()
     }
@@ -398,14 +408,64 @@ final class RulerWindow: NSPanel {
     }
 
     func screenFrame(for orientation: Orientation) -> NSRect {
-        return convertToScreen(rulerContentView.localFrame(for: orientation))
+        return convertToScreen(rulerContentView.convert(rulerContentView.localFrame(for: orientation), to: nil))
     }
 
-    func visibleFrame(in layout: RulerWindowLayout) -> NSRect {
-        return layout.visibleFrame(
-            showsHorizontalRule: rulerContentView.showsHorizontalRule,
-            showsVerticalRule: rulerContentView.showsVerticalRule
+    func length(of orientation: Orientation) -> CGFloat {
+        let frame = rulerContentView.localFrame(for: orientation)
+        return orientation == .horizontal ? frame.width : frame.height
+    }
+
+    func applyLayout(_ state: RulerLayoutState, display: Bool) {
+        isApplyingLayout = true
+        defer { isApplyingLayout = false }
+        let layout = state.layout(zeroCorner: settings.zeroCorner)
+        let showsHorizontal = rulerContentView.showsHorizontalRule
+        let showsVertical = rulerContentView.showsVerticalRule
+        let visibleFrame = layout.visibleFrame(
+            showsHorizontalRule: showsHorizontal,
+            showsVerticalRule: showsVertical
         )
+        rotationDegrees = state.rotationDegrees
+        rulerContentView.frameRotation = -rotationDegrees
+        updateSizeConstraintsForVisibleRules()
+
+        if rotationDegrees == 0 {
+            rotatedZeroOffset = nil
+            rulerContentView.setFrameOrigin(.zero)
+            setFrame(visibleFrame, display: false)
+        } else {
+            let zero = state.zeroPoint
+            let transform = CGAffineTransform(translationX: -zero.x, y: -zero.y)
+                .concatenating(rotationTransform)
+                .concatenating(CGAffineTransform(translationX: zero.x, y: zero.y))
+            let rotatedOrigin = visibleFrame.origin.applying(transform)
+            let rotatedBounds: NSRect
+            if showsHorizontal && showsVertical {
+                rotatedBounds = layout.horizontalFrame.applying(transform)
+                    .union(layout.verticalFrame.applying(transform))
+                    .union(layout.emptyCornerFrame(zeroCorner: settings.zeroCorner).applying(transform))
+            } else {
+                rotatedBounds = visibleFrame.applying(transform)
+            }
+            // Fit the rotated content into the integral window frame without moving its zero point.
+            let windowFrame = rotatedBounds.integral
+            rotatedZeroOffset = NSPoint(x: zero.x - windowFrame.minX, y: zero.y - windowFrame.minY)
+            setFrame(windowFrame, display: false)
+            rulerContentView.setFrameSize(visibleFrame.size)
+            rulerContentView.setFrameOrigin(NSPoint(
+                x: rotatedOrigin.x - windowFrame.minX,
+                y: rotatedOrigin.y - windowFrame.minY
+            ))
+        }
+
+        rulerContentView.needsLayout = true
+        rulerContentView.layoutSubtreeIfNeeded()
+        rulerContentView.needsDisplay = true
+        invalidateShadow()
+        if display {
+            displayIfNeeded()
+        }
     }
 
     func setVisibleRules(horizontal: Bool, vertical: Bool) {
@@ -431,23 +491,14 @@ final class RulerWindow: NSPanel {
     }
 
     func zeroPoint() -> NSPoint {
+        if let offset = rotatedZeroOffset {
+            return convertPoint(toScreen: offset)
+        }
+
         let geometry = ZeroCornerGeometry(zeroCorner: settings.zeroCorner)
-
-        if isRuleVisible(.horizontal) {
-            return geometry.zeroPoint(
-                in: screenFrame(for: .horizontal),
-                for: .horizontal
-            )
-        }
-
-        if isRuleVisible(.vertical) {
-            return geometry.zeroPoint(
-                in: screenFrame(for: .vertical),
-                for: .vertical
-            )
-        }
-
-        return frame.origin
+        let orientation: Orientation = isRuleVisible(.horizontal) ? .horizontal : .vertical
+        let localZero = geometry.zeroPoint(in: rulerContentView.localFrame(for: orientation), for: orientation)
+        return convertPoint(toScreen: rulerContentView.convert(localZero, to: nil))
     }
 
     var drawsActiveBorder: Bool {
@@ -460,7 +511,7 @@ final class RulerWindow: NSPanel {
     }
 
     private func updateRulerContentFrame() {
-        guard contentView === rulerContentView else { return }
+        guard rulerContentView.superview === contentView, rotationDegrees == 0 else { return }
 
         rulerContentView.frame = NSRect(origin: .zero, size: frame.size)
         rulerContentView.needsLayout = true
@@ -468,6 +519,14 @@ final class RulerWindow: NSPanel {
     }
 
     private func updateSizeConstraintsForVisibleRules() {
+        if rotationDegrees != 0 {
+            // The custom handles resize along the ruler axes while the panel remains screen-aligned.
+            let unrotatedMax = RulerWindowLayout.maxSize(zeroCorner: settings.zeroCorner)
+            let maxSpan = ceil(hypot(unrotatedMax.width, unrotatedMax.height)) + 1
+            minSize = .zero
+            maxSize = NSSize(width: maxSpan, height: maxSpan)
+            return
+        }
         minSize = RulerWindowLayout.minSize(
             zeroCorner: settings.zeroCorner,
             showsHorizontalRule: rulerContentView.showsHorizontalRule,
@@ -485,6 +544,13 @@ extension RulerWindow: RulerContextMenuActivating {
     func activateForRulerContextMenu() {
         makeKey()
         (nextResponder as? RulerController)?.activateForRulerContextMenu()
+    }
+}
+
+private final class RulerWindowContainer: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let hitView = super.hitTest(point)
+        return hitView === self ? nil : hitView
     }
 }
 
@@ -948,7 +1014,8 @@ final class RulerContentView: NSView {
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
-        guard bounds.contains(point) else { return nil }
+        let localPoint = convert(point, from: superview)
+        guard bounds.contains(localPoint) else { return nil }
 
         if let hitView = super.hitTest(point),
            hitView !== self,
@@ -956,7 +1023,7 @@ final class RulerContentView: NSView {
             return hitView
         }
 
-        return containsEmptyCorner(point) ? self : nil
+        return containsEmptyCorner(localPoint) ? self : nil
     }
 
     override func mouseEntered(with event: NSEvent) {
@@ -1268,39 +1335,31 @@ final class RulerController: NSWindowController, NSWindowDelegate, NotificationO
     }
 
     func align(at point: NSPoint) {
-        let horizontalLength = rulerWindow.screenFrame(for: .horizontal).width
-        let verticalLength = rulerWindow.screenFrame(for: .vertical).height
-        let layout = RulerWindowLayout.layout(
-            horizontalLength: horizontalLength,
-            verticalLength: verticalLength,
-            zeroPoint: point,
-            zeroCorner: state.settings.zeroCorner
-        )
-
-        rulerWindow.setFrame(rulerWindow.visibleFrame(in: layout), display: true)
-        rulerWindow.updateLayoutForCurrentZeroCorner()
+        state.layout.zeroPoint = point
+        rulerWindow.applyLayout(state.layout, display: true)
         captureStateFromWindow()
     }
 
     func prepareForZeroCornerChange(to zeroCorner: ZeroCorner) {
-        let zeroPoint = rulerWindow.zeroPoint()
-        let horizontalLength = rulerWindow.screenFrame(for: .horizontal).width
-        let verticalLength = rulerWindow.screenFrame(for: .vertical).height
-        let layout = RulerWindowLayout.layout(
-            horizontalLength: horizontalLength,
-            verticalLength: verticalLength,
-            zeroPoint: zeroPoint,
-            zeroCorner: zeroCorner
-        )
-
+        state.layout.zeroPoint = rulerWindow.zeroPoint()
         state.settings.zeroCorner = zeroCorner
-        rulerWindow.apply(settings: state.settings)
-        rulerWindow.alphaValue = windowAlphaValue(opacity)
-        updateIsFloatingPanel()
-        updateHasShadow()
-        rulerWindow.setFrame(rulerWindow.visibleFrame(in: layout), display: true)
+        applyStateToWindow(display: true)
         captureStateFromWindow()
-        notifyStateChanged()
+    }
+
+    func setRotation(degrees: CGFloat) {
+        previewRotation(degrees: degrees, around: rulerWindow.zeroPoint())
+        state.layout.rotationDegrees = rulerWindow.rotationDegrees
+        captureStateFromWindow()
+    }
+
+    func previewRotation(degrees: CGFloat, around pivot: NSPoint) {
+        var layout = state.layout
+        layout.zeroPoint = pivot
+        layout.rotationDegrees = degrees
+        guard layout.rotationDegrees != rulerWindow.rotationDegrees || pivot != rulerWindow.zeroPoint() else { return }
+
+        rulerWindow.applyLayout(layout, display: true)
     }
 
     func foreground() {
@@ -1353,13 +1412,33 @@ final class RulerController: NSWindowController, NSWindowDelegate, NotificationO
         let minVerticalLength = getMinSize(ruler: Ruler(.vertical)).height
         let maxVerticalLength = getMaxSize(ruler: Ruler(.vertical)).height
 
-        state.layout = RulerLayoutState(
-            zeroPoint: rulerWindow.zeroPoint(),
-            horizontalLength: min(max(horizontalLength, minHorizontalLength), maxHorizontalLength),
-            verticalLength: min(max(verticalLength, minVerticalLength), maxVerticalLength)
-        )
-        applyStateToWindow(display: true)
-        notifyStateChanged()
+        state.layout.zeroPoint = rulerWindow.zeroPoint()
+        state.layout.horizontalLength = min(max(horizontalLength, minHorizontalLength), maxHorizontalLength)
+        state.layout.verticalLength = min(max(verticalLength, minVerticalLength), maxVerticalLength)
+        rulerWindow.applyLayout(state.layout, display: true)
+        captureStateFromWindow()
+    }
+
+    func resizeRotatedWing(_ orientation: Orientation, from initialLength: CGFloat, screenDelta: NSSize) {
+        let localDelta = NSPoint(x: screenDelta.width, y: screenDelta.height)
+            .applying(rulerWindow.rotationTransform.inverted())
+        let geometry = ZeroCornerGeometry(zeroCorner: state.settings.zeroCorner)
+        let direction: CGFloat = geometry.growthDirection(for: orientation) == .positive ? 1 : -1
+        let ruler = Ruler(orientation)
+        let minSize = getMinSize(ruler: ruler)
+        let maxSize = getMaxSize(ruler: ruler)
+
+        state.layout.zeroPoint = rulerWindow.zeroPoint()
+        switch orientation {
+        case .horizontal:
+            let length = initialLength + localDelta.x * direction
+            state.layout.horizontalLength = min(max(length, minSize.width), maxSize.width)
+        case .vertical:
+            let length = initialLength + localDelta.y * direction
+            state.layout.verticalLength = min(max(length, minSize.height), maxSize.height)
+        }
+        rulerWindow.applyLayout(state.layout, display: true)
+        captureStateFromWindow()
     }
 
     func move(to frame: NSRect) {
@@ -1403,8 +1482,6 @@ final class RulerController: NSWindowController, NSWindowDelegate, NotificationO
     }
 
     private func applyStateToWindow(display: Bool) {
-        let zeroCorner = state.settings.zeroCorner
-        let layout = state.layout.layout(zeroCorner: zeroCorner)
         rulerWindow.apply(settings: state.settings)
         rulerWindow.alphaValue = windowAlphaValue(opacity)
         updateIsFloatingPanel()
@@ -1414,32 +1491,18 @@ final class RulerController: NSWindowController, NSWindowDelegate, NotificationO
             vertical: state.visibility.showsVertical
         )
         updateMouseTickDrawingVisibility()
-        rulerWindow.setFrame(
-            layout.visibleFrame(
-                showsHorizontalRule: state.visibility.showsHorizontal,
-                showsVerticalRule: state.visibility.showsVertical
-            ),
-            display: display
-        )
-        rulerWindow.updateLayoutForCurrentZeroCorner()
+        rulerWindow.applyLayout(state.layout, display: display)
     }
 
     private func captureStateFromWindow() {
-        var horizontalLength = state.layout.horizontalLength
-        var verticalLength = state.layout.verticalLength
-
         if rulerWindow.isRuleVisible(.horizontal) {
-            horizontalLength = rulerWindow.screenFrame(for: .horizontal).width
+            state.layout.horizontalLength = rulerWindow.length(of: .horizontal)
         }
         if rulerWindow.isRuleVisible(.vertical) {
-            verticalLength = rulerWindow.screenFrame(for: .vertical).height
+            state.layout.verticalLength = rulerWindow.length(of: .vertical)
         }
 
-        state.layout = RulerLayoutState(
-            zeroPoint: rulerWindow.zeroPoint(),
-            horizontalLength: horizontalLength,
-            verticalLength: verticalLength
-        )
+        state.layout.zeroPoint = rulerWindow.zeroPoint()
         state.visibility = RulerWingVisibility(
             horizontal: rulerWindow.isRuleVisible(.horizontal),
             vertical: rulerWindow.isRuleVisible(.vertical)
@@ -1455,6 +1518,10 @@ final class RulerController: NSWindowController, NSWindowDelegate, NotificationO
         mouseInteraction.windowWillStartLiveResize()
     }
 
+    func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
+        return rulerWindow.rotationDegrees == 0 ? frameSize : sender.frame.size
+    }
+
     func windowDidEndLiveResize(_ notification: Notification) {
         captureStateFromWindow()
         mouseInteraction.windowDidEndLiveResize()
@@ -1465,6 +1532,7 @@ final class RulerController: NSWindowController, NSWindowDelegate, NotificationO
     }
 
     func windowDidMove(_ notification: Notification) {
+        guard !rulerWindow.isApplyingLayout else { return }
         rulerWindow.invalidateShadow()
         captureStateFromWindow()
         onDragged?(self)
@@ -1478,6 +1546,7 @@ final class RulerController: NSWindowController, NSWindowDelegate, NotificationO
 
     func windowDidResignKey(_ notification: Notification) {
         stopKeyListener()
+        (NSApp.delegate as? AppDelegate)?.cancelFreeRotation(for: self)
     }
 
     override func mouseEntered(with event: NSEvent) {
@@ -1594,7 +1663,12 @@ extension RulerController {
         guard !isRulerInteractionSuspended,
               rulerWindow.isKeyWindow else { return event }
 
-        if let appDelegate = NSApp.delegate as? AppDelegate,
+        let appDelegate = NSApp.delegate as? AppDelegate
+        if appDelegate?.handleFreeRotationKey(event, for: self) == true {
+            return nil
+        }
+
+        if let appDelegate = appDelegate,
            appDelegate.performRulerHotkey(
                keyCode: Int(event.keyCode),
                modifierFlags: keyboardModifiers,

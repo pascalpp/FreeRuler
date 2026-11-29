@@ -280,6 +280,28 @@ struct RulerLayoutState: Equatable, Codable {
     var zeroPoint: NSPoint
     var horizontalLength: CGFloat
     var verticalLength: CGFloat
+    private var savedRotationDegrees: CGFloat?
+
+    var rotationDegrees: CGFloat {
+        get { return Self.normalizedRotation(savedRotationDegrees ?? 0) }
+        set {
+            let normalized = Self.normalizedRotation(newValue)
+            savedRotationDegrees = normalized == 0 ? nil : normalized
+        }
+    }
+
+    private static func normalizedRotation(_ value: CGFloat) -> CGFloat {
+        guard value.isFinite else { return 0 }
+        let degrees = value.truncatingRemainder(dividingBy: 360)
+        if degrees > 180 { return degrees - 360 }
+        if degrees <= -180 { return degrees + 360 }
+        return degrees
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case zeroPoint, horizontalLength, verticalLength
+        case savedRotationDegrees = "rotationDegrees"
+    }
 
     init(
         zeroPoint: NSPoint,
