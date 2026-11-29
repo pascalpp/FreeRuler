@@ -17,6 +17,9 @@ final class ResizeHandleView: NSView {
     private var trackingArea: NSTrackingArea?
     private var dragInitialMouseLocation: NSPoint?
     private var dragInitialWindowFrame: NSRect?
+#if !SNAPSHOT_GENERATOR
+    private var dragInitialRotatedLength: CGFloat?
+#endif
     private var wasMovableByWindowBackgroundBeforeDrag: Bool?
     private var childWindowFramesBeforeDrag: [(window: NSWindow, frame: NSRect)] = []
     private var mouseTicksSuspendedDuringResize = false
@@ -75,15 +78,15 @@ final class ResizeHandleView: NSView {
     }
 
     override func resetCursorRects() {
-        addCursorRect(bounds, cursor: windowResizeCursor(for: orientation))
+        addCursorRect(bounds, cursor: resizeCursor)
     }
 
     override func cursorUpdate(with event: NSEvent) {
-        windowResizeCursor(for: orientation).set()
+        resizeCursor.set()
     }
 
     override func mouseEntered(with event: NSEvent) {
-        windowResizeCursor(for: orientation).set()
+        resizeCursor.set()
     }
 
     override func mouseExited(with event: NSEvent) {
@@ -111,6 +114,12 @@ final class ResizeHandleView: NSView {
         dragInitialMouseLocation = screenLocation(for: event, in: window)
         dragInitialWindowFrame = window.frame
         wasMovableByWindowBackgroundBeforeDrag = window.isMovableByWindowBackground
+        #if !SNAPSHOT_GENERATOR
+        if let controller = window.windowController as? RulerController,
+           controller.rulerWindow.rotationDegrees != 0 {
+            dragInitialRotatedLength = controller.rulerWindow.length(of: orientation)
+        }
+        #endif
 
         window.isMovableByWindowBackground = false
         window.makeKey()
@@ -131,6 +140,13 @@ final class ResizeHandleView: NSView {
             width: mouseLocation.x - dragInitialMouseLocation.x,
             height: mouseLocation.y - dragInitialMouseLocation.y
         )
+        #if !SNAPSHOT_GENERATOR
+        if let initialLength = dragInitialRotatedLength,
+           let controller = window.windowController as? RulerController {
+            controller.resizeRotatedWing(orientation, from: initialLength, screenDelta: delta)
+            return
+        }
+        #endif
         let nextFrame = resizedRulerFrame(
             orientation: orientation,
             zeroCorner: zeroCorner,
@@ -167,8 +183,25 @@ final class ResizeHandleView: NSView {
         resetDragState()
         restoreRulerCursor(with: event)
         if contains(event) {
-            windowResizeCursor(for: orientation).set()
+            resizeCursor.set()
         }
+    }
+
+    private var resizeCursor: NSCursor {
+        #if !SNAPSHOT_GENERATOR
+        if let rulerWindow = window as? RulerWindow, rulerWindow.rotationDegrees != 0 {
+            let angle = rulerWindow.rotationDegrees + (orientation == .vertical ? 90 : 0)
+            let octant = Int((angle / 45).rounded())
+            if #available(macOS 15.0, *) {
+                let positions: [NSCursor.FrameResizePosition] = [.right, .bottomRight, .bottom, .bottomLeft]
+                return NSCursor.frameResize(position: positions[(octant % 4 + 4) % 4], directions: .all)
+            }
+
+            let quadrant = Int((angle / 90).rounded())
+            return windowResizeCursor(for: quadrant.isMultiple(of: 2) ? .horizontal : .vertical)
+        }
+        #endif
+        return windowResizeCursor(for: orientation)
     }
 
     func frame(in bounds: NSRect) -> NSRect {
@@ -450,6 +483,9 @@ final class ResizeHandleView: NSView {
     private func resetDragState() {
         dragInitialMouseLocation = nil
         dragInitialWindowFrame = nil
+        #if !SNAPSHOT_GENERATOR
+        dragInitialRotatedLength = nil
+        #endif
         wasMovableByWindowBackgroundBeforeDrag = nil
         childWindowFramesBeforeDrag = []
     }
